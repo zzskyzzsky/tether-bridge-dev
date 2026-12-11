@@ -50,7 +50,11 @@ GATEWAY_SESSION = _load_session_name()
 # 记 llm 失败 → 重试叠加 → 连续失败告警）。会话超阈值就归档并重建同名会话。
 GATEWAY_SESSION_MAX_MESSAGES = 240
 # 单条消息的处理上限。旧值 300s 在大上下文下必超时；正常（重置后）一条 1 分钟内结束。
-GATEWAY_CHAT_TIMEOUT = 600
+# ⚠️ 2026-12-11 mac 实测根因：多工具长回合（十几步工具调用）合法地超 600s →
+# watcher 判 llm 失败 → 60s 后重试同一条 → 同一段正文被重新投给 agent，每次一整轮 LLM
+# （当天 3.14.6 正文因此收到 3 次）。所以窗口/长任务期用 drop-in 抬到 1800：
+#   Environment=GATEWAY_CHAT_TIMEOUT=1800   （改完必须重启 tether-watcher 才生效）
+GATEWAY_CHAT_TIMEOUT = int(os.environ.get("GATEWAY_CHAT_TIMEOUT", "600"))
 # 已确认存在的 gateway 会话名（主会话 + 重试会话 -r{n}），避免每次调用重复 POST 建会话
 _ENSURED_GW_SESSIONS = set()
 GATEWAY_ARCHIVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive")
@@ -1547,11 +1551,38 @@ def _ack_incoming(msg_id):
         return False
 
 
+def _already_acked(msg_id):
+    """该行是否已被别处标记已读（acked=1）。
+
+    超时重试前必须查一次：长回合超时后同一条消息常已被另一路径（上一轮迟到的
+    _ack_incoming / 另一 watcher 实例 / 人工 ql）处理过，再重试就是整轮 LLM 白烧
+    （2026-12-11 mac 实测：同一段正文被重投 3 次，每次一整轮）。查询失败按「未处理」
+    处理——错误放行比错误丢消息安全。
+    """
+    if not msg_id:
+        return False
+    try:
+        import sqlite3 as _sq
+        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tether.db")
+        conn = _sq.connect(db_path, timeout=3)
+        row = conn.execute("SELECT acked FROM messages WHERE id=?", (msg_id,)).fetchone()
+        conn.close()
+        return bool(row and row[0])
+    except Exception:
+        return False
+
+
 def _inbound_ready(msg_id):
     """失败过的消息是否已过退避时间、可再次尝试。未曾失败的消息总是就绪。"""
     st = _FAILED_ATTEMPTS.get(msg_id)
     if not st:
         return True
+    # 重试前先核库：已被别处处理就取消重试（否则同一段文本每 60s 重新跑一整轮 LLM）
+    if _already_acked(msg_id):
+        log(f"⏭ {msg_id[:8]} 已被别处处理（acked=1），取消重试")
+        _FAILED_ATTEMPTS.pop(msg_id, None)
+        _SKIP_LOG_TS.pop(msg_id, None)
+        return False
     attempts, last_ts = st[0], st[1]
     kind = st[2] if len(st) > 2 else "llm"
     if kind == "offline":
