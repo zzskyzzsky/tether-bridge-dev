@@ -22,6 +22,16 @@ DB_PATH = os.environ.get("TETHER_DB_PATH") or os.path.join(
 PEER_KEY = os.environ.get("TETHER_PEER_KEY", "").strip() or "peer"
 # 去重窗：普通 120 秒；watcher 出站 auto-reply 自带 X-Tether-Auto-Reply: 1 → 600 秒
 DEDUP_WINDOW_DEFAULT = 120
+
+# ── 入站风暴闸（v3.14, 2026-12-11）────────────────────────────────────
+# 为什么不是"文本相似度去重"：实测对端重复投递的是**摘要式改写**（直连长文 + relay 短版），
+# 归一化后 SequenceMatcher 只有 0.09–0.42，任何可用阈值都抓不到，调低就误杀。
+# 因此按"同窗口内入站条数"封顶：超过配额的消息直接丢弃（不入库、不触发 LLM），
+# 记 dedup_log 供事后核对。目的不是判重，而是把"重复消息风暴"限幅。
+INBOUND_RATE_MAX = int(os.environ.get("TETHER_INBOUND_RATE_MAX", "12"))   # 条
+INBOUND_RATE_WINDOW = int(os.environ.get("TETHER_INBOUND_RATE_WINDOW", "600"))  # 秒
+# 只有"已积压"时才真正丢弃：watcher 跟得上说明这些是有效对话，丢了就是误杀。
+INBOUND_RATE_PENDING_MIN = int(os.environ.get("TETHER_INBOUND_RATE_PENDING", "3"))
 DEDUP_WINDOW_AUTO_REPLY = 600
 NOTIFY_FILE = "/tmp/tether_notify.json"
 HANDOFF_FILE = "/tmp/tether_handoff.json"
@@ -120,6 +130,40 @@ def status():
         "watcher_lag": round(watcher_lag, 1) if watcher_lag is not None else None,
     })
 
+def _ts_epoch(s):
+    """兼容两种时间格式：入站 ISO8601，出站 'YYYY-MM-DD HH:MM:SS'（本地时区）。"""
+    s = (s or "").strip()
+    if not s:
+        return 0.0
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        pass
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").timestamp()
+    except Exception:
+        return 0.0
+
+
+def _peer_rate_limited(now_ts):
+    """入站风暴闸：窗口内已入库的对端消息数 >= 配额 → 视为超限。
+
+    只看 messages 表（纯入站）；被丢弃的消息不入库，所以窗口滑走后自动恢复。
+    """
+    cutoff = now_ts - INBOUND_RATE_WINDOW
+    with _db_conn() as conn:
+        rows = conn.execute(
+            "SELECT received_at FROM messages ORDER BY rowid DESC LIMIT ?",
+            (max(INBOUND_RATE_MAX * 4, 40),)).fetchall()
+    recent = sum(1 for r in rows if _ts_epoch(r["received_at"]) >= cutoff)
+    if recent < INBOUND_RATE_MAX:
+        return False
+    # 配额满了但 watcher 没积压 → 正常高频协作，放行；真积压才限幅
+    with _db_conn() as conn:
+        pending = conn.execute("SELECT COUNT(*) FROM messages WHERE acked=0").fetchone()[0]
+    return pending >= INBOUND_RATE_PENDING_MIN
+
+
 @app.route("/message", methods=["POST"])
 def receive():
     data = request.get_json(silent=True) or {}
@@ -161,6 +205,15 @@ def receive():
                 (dkey, now_ts, window_s))
     if hit:
         return jsonify({"status": "ok", "dropped": "dup", "window_s": window_s})
+    if _peer_rate_limited(now_ts):
+        with _db_conn() as conn:
+            conn.execute(
+                "INSERT INTO dedup_log (ts,key,window_s,action,preview) VALUES (?,?,?,?,?)",
+                (now_ts, dkey, INBOUND_RATE_WINDOW, "rate_limited",
+                 content.replace("\n", " ")[:40]))
+        return jsonify({"status": "ok", "dropped": "rate_limited",
+                        "window_s": INBOUND_RATE_WINDOW})
+
 
     msg_id = str(uuid.uuid4())
     with _db_conn() as conn:

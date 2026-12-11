@@ -6,7 +6,7 @@ Tether Watcher — 事件驱动消息处理器
 
 独立于 tether_server.py 运行，没有耦合。
 """
-import json, os, resource, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
+import json, os, re, resource, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 from datetime import datetime, timezone
 
 # 设置本机请求绕过 HTTP 代理（MacBook 上可能配了 Clash 环境变量）
@@ -17,7 +17,34 @@ NOTIFY_FILE = "/tmp/tether_notify.json"
 HANDOFF_FILE = "/tmp/tether_handoff.json"
 HEARTBEAT_FILE = "/tmp/tether_watcher_heartbeat.json"
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://127.0.0.1:8642")
-GATEWAY_SESSION = "tether-watcher"
+_SESSION_BASE = "tether-watcher"
+SESSION_STATE_FILE = (os.environ.get("TETHER_SESSION_STATE")
+                      or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".gw_session.json"))
+
+
+def _load_session_name():
+    """从状态文件读当前会话名；没有就回默认基名（兼容升级前的写死值）。"""
+    try:
+        with open(SESSION_STATE_FILE) as f:
+            name = (json.load(f).get("active") or "").strip()
+        if name and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
+            return name
+    except Exception:
+        pass
+    return _SESSION_BASE
+
+
+def _persist_session_name(name):
+    try:
+        tmp = SESSION_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"active": name, "updated_at": datetime.now(timezone.utc).isoformat()}, f)
+        os.replace(tmp, SESSION_STATE_FILE)
+    except Exception as e:
+        log(f"⚠️ 会话名持久化失败: {str(e)[:60]}")
+
+
+GATEWAY_SESSION = _load_session_name()
 # 上下文膨胀会把每轮 LLM 往返拖到 30s 级（2026-10-23 实测：418 条消息 / 单次 prompt
 # 34 万 token → 一条消息里 7~10 次工具调用累计 5~6 分钟，超过旧的 300s 超时 →
 # 记 llm 失败 → 重试叠加 → 连续失败告警）。会话超阈值就归档并重建同名会话。
@@ -601,8 +628,13 @@ def _gateway_chat(message, timeout=GATEWAY_CHAT_TIMEOUT, session=None):
             # 而 _ENSURED_GW_SESSIONS 缓存仍记着它 → ensure 被缓存短路没重建）。
             # 网关不会自动建会话，必须自愈一次，否则此后每条消息都 404。
             if e.code == 404 and attempt == 0:
-                log(f"♻️ 会话 {session} 不存在（404），重建后重试")
+                log(f"♻️ 会话 {session} 不存在（404），自愈后重试")
                 _ENSURED_GW_SESSIONS.discard(session)
+                if session == GATEWAY_SESSION:
+                    # 主会话 404 多半是刚被删过：同名重建会撞墓碑，直接换新名
+                    _rotate_gateway_session("chat 404 session_not_found")
+                    session = GATEWAY_SESSION
+                    url = f"{GATEWAY_URL}/api/sessions/{session}/chat"
                 _ensure_gateway_session(session)
                 continue
             err = str(e)
@@ -621,6 +653,22 @@ def _gateway_chat(message, timeout=GATEWAY_CHAT_TIMEOUT, session=None):
         except Exception as e:
             return None, str(e)
     return None, "Gateway 失败（重试耗尽）"
+
+
+def _rotate_gateway_session(reason=""):
+    """换一个从未用过的新会话名并持久化。
+
+    2026-12-11 网关行为变更：会话 DELETE 后 id 变成墓碑，POST 重建返回 409
+    `session_deleted`、chat 返回 404 —— 旧实现"删了再用同名重建"必然死循环：
+    watcher 每条消息都 404→重建失败→退避重试，对端看到的就是同一内容反复投递。
+    """
+    global GATEWAY_SESSION
+    old = GATEWAY_SESSION
+    GATEWAY_SESSION = f"{_SESSION_BASE}-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    _persist_session_name(GATEWAY_SESSION)
+    _ENSURED_GW_SESSIONS.clear()
+    log(f"♻️ Gateway 会话名轮换: {old} → {GATEWAY_SESSION}（{reason or '会话已删除，不可复用'}）")
+    return GATEWAY_SESSION
 
 
 def _drop_gateway_session(session):
@@ -649,7 +697,7 @@ def _session_for_attempt(msg_id):
     return f"{GATEWAY_SESSION}-r{n}" if n else GATEWAY_SESSION
 
 
-def _ensure_gateway_session(session=None):
+def _ensure_gateway_session(session=None, _allow_rotate=True):
     """确保 Gateway session 存在（默认主会话；重试会话按名创建一次）"""
     session = session or GATEWAY_SESSION
     if session in _ENSURED_GW_SESSIONS:
@@ -664,7 +712,19 @@ def _ensure_gateway_session(session=None):
         log(f"Gateway session 已创建（{session}）")
     except urllib.error.HTTPError as e:
         if e.code == 409:
-            _ENSURED_GW_SESSIONS.add(session)   # 已存在
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            # 409 有两种语义：已存在（可继续用） vs 墓碑（id 被删过，永不可复用）
+            if "session_deleted" in body or "cannot be reused" in body:
+                if _allow_rotate and session == GATEWAY_SESSION:
+                    _rotate_gateway_session("创建时命中墓碑（409 session_deleted）")
+                    return _ensure_gateway_session(_allow_rotate=False)
+                log(f"⚠️ 会话 {session} 是墓碑，且不可轮换（重试会话）")
+            else:
+                _ENSURED_GW_SESSIONS.add(session)   # 已存在
         else:
             log(f"Gateway session 创建失败: HTTP {e.code}")
     except Exception as e:
@@ -714,17 +774,17 @@ def _maybe_reset_gateway_session(force=False):
     if not force and count < GATEWAY_SESSION_MAX_MESSAGES:
         return False
     path = _archive_gateway_session()
+    old = GATEWAY_SESSION
+    # 先换新名并建好，再删旧会话：顺序反过来会先制造墓碑、再撞 409（2026-12-11 事故）
+    _rotate_gateway_session("上下文超阈值，归档后换新会话")
+    _ensure_gateway_session()
     try:
-        req = urllib.request.Request(f"{GATEWAY_URL}/api/sessions/{GATEWAY_SESSION}",
+        req = urllib.request.Request(f"{GATEWAY_URL}/api/sessions/{old}",
                                      headers=_gateway_headers(), method="DELETE")
         urllib.request.urlopen(req, timeout=30).close()
-        # ⚠️ 必须清掉存在性缓存，否则下面 _ensure_gateway_session 会被缓存短路、
-        # 不真正重建（网关不会自动建会话）→ 此后每条消息 chat 都 404
-        _ENSURED_GW_SESSIONS.discard(GATEWAY_SESSION)
     except Exception as e:
-        log(f"⚠️ 会话删除失败: {str(e)[:80]}")
-    _ensure_gateway_session()
-    log(f"♻️ Gateway 会话已重置（原 {count} 条 → 0，归档 {path or '失败'}）")
+        log(f"⚠️ 旧会话 {old} 删除失败（不影响使用）: {str(e)[:80]}")
+    log(f"♻️ Gateway 会话已重置（原 {count} 条 → 0，{old} → {GATEWAY_SESSION}，归档 {path or '失败'}）")
     return True
 
 

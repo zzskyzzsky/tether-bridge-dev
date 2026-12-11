@@ -6,3 +6,4 @@ tether.db-shm
 tether.db-wal
 .env
 watcher_heartbeat.json
+.gw_session.json
