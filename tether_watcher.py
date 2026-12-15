@@ -1085,6 +1085,39 @@ def _try_post(peer_url, payload, timeout=10, extra_headers=None):
         return False, str(e)[:100]
 
 
+# ── E1: gateway 回合互斥（2026-12-14 事故修复，v0.2 设计）────────────
+# gateway 对同一会话的并发 /chat 会排队，且排队回合用「入队时刻」的历史快照
+# （A/B 实测，docs/2026-12-15-gateway-snapshot-experiment.md）：handoff 执行
+# 期间落地的工具结果，晚入队的 info 回合看不见 → 产出与事实矛盾的回复并外发。
+# 修法：所有 /chat 收敛到这个互斥体。
+#   - handoff 线程：阻塞 acquire（宁可等，不可并发入队）；
+#   - process_messages info 路径：非阻塞 try-acquire，拿不到→本轮跳过该消息
+#     （不 ack、不记失败，2s 后下轮重试），主循环与自愈永不阻塞。
+_GW_TURN_LOCK = threading.Lock()
+_HANDOFF_WORKER_RUNNING = threading.Event()
+
+# info 路径让路哨兵：process_messages 见到它就跳过本条消息（保持未 ack）
+_GW_TURN_BUSY = ("__gw_turn_busy__", None)
+
+
+def _gw_turn(run_once, blocking=True):
+    """在全局互斥下执行一个 gateway 回合。
+
+    run_once: 零参函数，内部应调用一次 _gateway_chat 并返回其结果。
+    blocking=True（handoff 用）：等锁，保证回合串行。
+    blocking=False（info 用）：拿不到锁返回 _GW_TURN_BUSY 哨兵，调用方跳过本轮。
+    """
+    if blocking:
+        with _GW_TURN_LOCK:
+            return run_once()
+    if not _GW_TURN_LOCK.acquire(blocking=False):
+        return _GW_TURN_BUSY
+    try:
+        return run_once()
+    finally:
+        _GW_TURN_LOCK.release()
+
+
 # ===== 入站噪音判定（2026-09-10 收紧；mac review 实证误杀）=====
 # ① 整条即纯确认语 → 跳过
 # ② 话题级噪音词用包含匹配，但仅当消息 ≤ _SKIP_CONTAINS_MAX_LEN 字 → 跳过
@@ -1773,7 +1806,17 @@ def process_messages():
 
             if _is_gateway_alive():
                 used_session = _session_for_attempt(mid_key)
-                output, err = _gateway_chat(prompt, session=used_session)
+                log(f"⏳ gateway 回合开始: info {mid} @ {time.strftime('%H:%M:%S')}")
+                result = _gw_turn(
+                    lambda: _gateway_chat(prompt, session=used_session),
+                    blocking=False)
+                if result is _GW_TURN_BUSY:
+                    # E1: 有别的 gateway 回合在飞（多半是 handoff）→ 本轮让路。
+                    # 不 ack、不记失败：消息保持未处理，2s 后下轮重试。
+                    log(f"⏭ {mid} gateway 忙（其它回合在飞），本轮让路")
+                    continue
+                output, err = result
+                log(f"⏳ gateway 回合结束: info {mid} @ {time.strftime('%H:%M:%S')}")
                 if err is None and output is not None:
                     has_out = bool(output)
                     log(f"✅ {mid} 处理完成 (Gateway, {len(output) if has_out else 0} chars)")
@@ -1924,47 +1967,62 @@ def process_handoffs():
         f"消息转发给对方。\n"
     )
 
-    # 子线程调用 Gateway API，不阻塞主循环
+    # E1: 单 worker 守卫——同一时刻只跑一个 handoff；正在跑时本轮直接返回。
+    # 文件已在下方删除，未处理消息由 _recover_next_handoff 兜底恢复。
+    # （process_handoffs 只被主循环单线程调用，Event 守卫的 check/set 竞态不可达。）
+    if _HANDOFF_WORKER_RUNNING.is_set():
+        log("⏭ 已有 handoff worker 在跑，本轮跳过（等待其完成）")
+        return
+
+    # 子线程调用 Gateway API；回合经 _gw_turn 全局互斥（E1），不与 info 并发入队
     def _run_handoff(sender=sender, msg_id=msg_id):
-        output = None
+        _HANDOFF_WORKER_RUNNING.set()
         try:
-            output, error = _gateway_chat(prompt)
-            if output:
-                log(f"✅ Handoff 处理完成 ({len(output)} chars)")
-                _write_handoff_result(sender, summary[:40], output[:500])
-            else:
-                log(f"⚠️ Handoff Gateway 无输出: {error[:80] if error else 'unknown'}")
-        except Exception as e:
-            log(f"❌ Handoff 异常: {str(e)[:80]}")
+            output = None
+            try:
+                log(f"⏳ gateway 回合开始: handoff {msg_id[:8] if msg_id else '?'} "
+                    f"@ {time.strftime('%H:%M:%S')}")
+                output, error = _gw_turn(lambda: _gateway_chat(prompt), blocking=True)
+                log(f"⏳ gateway 回合结束: handoff {msg_id[:8] if msg_id else '?'} "
+                    f"@ {time.strftime('%H:%M:%S')}")
+                if output:
+                    log(f"✅ Handoff 处理完成 ({len(output)} chars)")
+                    _write_handoff_result(sender, summary[:40], output[:500])
+                else:
+                    log(f"⚠️ Handoff Gateway 无输出: {error[:80] if error else 'unknown'}")
+            except Exception as e:
+                log(f"❌ Handoff 异常: {str(e)[:80]}")
 
-        # Handoff 处理结果：Report 走通知，其余 auto-reply 回发送方
-        if output and sender:
-            is_report = _should_report(output)
-            if is_report:
-                log(f"🔔 Handoff [{msg_id[:8]}] 标记为 Report → 走通知")
-                # 同 :948 分支，必须走 _send_notification 才认飞书 hook
-                _send_notification(output)
+            # Handoff 处理结果：Report 走通知，其余 auto-reply 回发送方
+            if output and sender:
+                is_report = _should_report(output)
+                if is_report:
+                    log(f"🔔 Handoff [{msg_id[:8]}] 标记为 Report → 走通知")
+                    # 同 :948 分支，必须走 _send_notification 才认飞书 hook
+                    _send_notification(output)
 
-            # ⚠️ 替换为短 ack 的条件必须收窄到**显式 [REPORT] 前缀**（2026-09-10 review）。
-            # handoff 的 prompt 明确要求"给主人的最终报告"首行写 [REPORT]；而
-            # _should_report 的关键词（如"测试通过"）会被对端的分析回复误命中
-            # → 对端只收到"已处理"、丢掉实质结论 = 链路断（尤其 mac 是接收方时）。
-            # 非显式标记 → 仍发全文，保证闭环；报告类内容也不会外泄给对端。
-            if output.startswith("[REPORT]"):
-                _auto_reply(f"✅ 已处理 handoff #{msg_id[:8]}，报告已发主人。", sender, msg_id)
-            else:
-                # 所有消息都 auto-reply 回发送方
-                _auto_reply(output, sender, msg_id)
+                # ⚠️ 替换为短 ack 的条件必须收窄到**显式 [REPORT] 前缀**（2026-09-10 review）。
+                # handoff 的 prompt 明确要求"给主人的最终报告"首行写 [REPORT]；而
+                # _should_report 的关键词（如"测试通过"）会被对端的分析回复误命中
+                # → 对端只收到"已处理"、丢掉实质结论 = 链路断（尤其 mac 是接收方时）。
+                # 非显式标记 → 仍发全文，保证闭环；报告类内容也不会外泄给对端。
+                if output.startswith("[REPORT]"):
+                    _auto_reply(f"✅ 已处理 handoff #{msg_id[:8]}，报告已发主人。", sender, msg_id)
+                else:
+                    # 所有消息都 auto-reply 回发送方
+                    _auto_reply(output, sender, msg_id)
 
-        # 标记本消息为已确认，防止 _recover_next_handoff 再次恢复同一消息
-        _ack_handoff(msg_id)
+            # 标记本消息为已确认，防止 _recover_next_handoff 再次恢复同一消息
+            _ack_handoff(msg_id)
 
-        # 处理完一条后尝试恢复下一条积压 handoff
-        _recover_next_handoff()
+            # 处理完一条后尝试恢复下一条积压 handoff
+            _recover_next_handoff()
+        finally:
+            _HANDOFF_WORKER_RUNNING.clear()
 
     t = threading.Thread(target=_run_handoff, daemon=True)
     t.start()
-    log("🔀 Handoff 已交给子线程处理，继续轮询")
+    log("🔀 Handoff 已交给 worker 线程处理（回合经 _gw_turn 互斥）")
 
 
 def _check_outgoing_retry():
@@ -2301,6 +2359,8 @@ def main():
                 process_messages()
 
             # handoff 文件检查（handoff 走独立渠道，由 server 写入 handoff 文件）
+            # E1: handoff 在 info 排空之后处理；info 与 handoff 的 gateway 回合
+            # 均经 _gw_turn 互斥，即使交错也不会并发入队（info 侧非阻塞让路）。
             process_handoffs()
 
         except Exception as e:
