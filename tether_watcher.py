@@ -324,6 +324,61 @@ _HANDOFF_PROMPT_DECL = (
 _AUTOREPLY_PREFIX_TMPL = "【{sender_nick} 代答·非主会话】\n"
 
 
+# ── E3: 出口断言闸门（2026-12-14 事故修复，v0.2）────────────────────
+# 无产物支撑的结案/完成/删除/否认类陈述曾被自动回复外发并被对端采信
+# （15:39:35 假闭环、mac 15:39:34 假否认）。原则：
+#   1) 证据只认结构化信号（哈希/绝对路径/HTTP 状态码/exit_code），
+#      「日志」「截图」这类裸词可被口述冒充，不作为证据（评审意见）；
+#   2) 命中不丢弃——替换为中性缓冲话术照常发送（对端有明确回应信号，
+#      不会因 ack 后永久沉默而无从重试），同时节流通知主人。
+_ASSERTION_PAT = re.compile(
+    r"闭环|已闭环|任务完成|验证完成|已完成|已全部完成|全部执行完毕|"
+    r"已删除|已删|删了|已清掉|已 shred|我没跑|未执行|一次请求都没发|结案|"
+    r"已搞定|搞定|\bdone\b|\bfinished\b"
+)
+_EVIDENCE_RES = (
+    re.compile(r"\b[0-9a-f]{64}\b"),              # sha256 全哈希
+    re.compile(r"\b[0-9a-f]{32}\b"),              # md5 全哈希
+    re.compile(r"\b[0-9a-f]{6,24}…[0-9a-f]{4,12}\b"),  # 截断哈希
+    re.compile(r"(?<![\w/])/(?:home|tmp|Users|var|opt|etc|root|mnt)/[\w./\-]+"),  # 绝对路径
+    re.compile(r"\bhttp=\d{3}\b|\bHTTP \d{3}\b"),  # HTTP 状态码
+    re.compile(r"\bexit_code=\d+\b|\b退出码[=:]?\s*\d+"),
+)
+_BUFFER_WORDS = ("待核", "待确认", "待复核", "疑似", "推测", "可能", "初步",
+                 "待验证", "暂缓")
+_ASSERTION_BUFFER_TEXT = (
+    "【出口校验】本条回复含未附结构化证据（哈希/路径/状态码）的结论性表述，"
+    "已暂缓外发，待人工确认后跟进。"
+)
+_ASSERTION_NOTIFY_COOLDOWN = 600.0  # 同内容告警 10 分钟内不重复
+_assertion_notify_cache = {}  # content_key -> ts
+
+
+def _has_unbacked_assertion(text):
+    """结案/完成/删除类断言无结构化证据信号 → True（替换为缓冲话术外发）。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if not _ASSERTION_PAT.search(t):
+        return False
+    if any(b in t for b in _BUFFER_WORDS):
+        return False  # 自带缓冲语的「待核」结论放行
+    if any(p.search(t) for p in _EVIDENCE_RES):
+        return False  # 自带结构化证据放行
+    return True
+
+
+def _notify_owner_throttled(text):
+    """主人告警，按内容键 600s 节流（_send_notification 自身另有 30s 内容去重）。"""
+    key = text[:80]
+    now = time.time()
+    last = _assertion_notify_cache.get(key, 0.0)
+    if now - last < _ASSERTION_NOTIFY_COOLDOWN:
+        return
+    _assertion_notify_cache[key] = now
+    _send_notification(text)
+
+
 # 超时唤醒去重缓存
 _HANDOFF_TIMEOUT_CACHE = {}  # outgoing_msg_id -> timestamp
 _HANDOFF_TIMEOUT_MINUTES = 15  # 默认15分钟（之前5分钟，通知太频繁）
@@ -1272,6 +1327,15 @@ def _auto_reply(output, sender_info, original_msg_id=None):
     if _is_error_output(output):
         log(f"⏭️ auto-reply 跳过：疑似上游报错文本（{output.strip()[:40]!r}）")
         return
+
+    # E3: 无支撑断言不原样外发。不丢弃——替换为中性缓冲话术走正常发送路径，
+    # 对端收到明确的「待人工确认」信号；主人收节流告警做最终裁决。
+    if _has_unbacked_assertion(output):
+        log(f"🚫 auto-reply 拦截：无结构化证据的结案/删除/完成类断言 "
+            f"({output.strip()[:40]!r}) → 以缓冲话术替代外发 + 转主人通知")
+        _notify_owner_throttled(
+            f"[tp-watcher] auto-reply 出口拦截（原文本见日志，请人工核实后转告对方）：\n{output[:800]}")
+        output = _ASSERTION_BUFFER_TEXT
 
     # 目标主机：优先 TETHER_PEER_HOST（IP 直连，不依赖短名解析）
     # 2026-09-01 修复保留（当时 mac 解析不了 zzskytpg3 → auto-reply 全部 DNS 失败）。
