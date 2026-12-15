@@ -352,6 +352,8 @@ _ASSERTION_BUFFER_TEXT = (
 )
 _ASSERTION_NOTIFY_COOLDOWN = 600.0  # 同内容告警 10 分钟内不重复
 _assertion_notify_cache = {}  # content_key -> ts
+# 本机告警身份标签（两端共用同一份文件，不能硬编码机器名——tp v2 评审点 2）
+_LOCAL_WATCHER_TAG = f"{__import__('socket').gethostname()}-watcher"
 
 
 def _quote_mask_spans(t):
@@ -1366,7 +1368,7 @@ def _auto_reply(output, sender_info, original_msg_id=None):
         log(f"🚫 auto-reply 拦截：无结构化证据的结案/删除/完成类断言 hits={hits} "
             f"msg_id={original_msg_id} ({output.strip()[:40]!r}) → 以缓冲话术替代外发 + 转主人通知")
         _notify_owner_throttled(
-            f"[mac-watcher] [E3] verdict=downgraded rule=E3.v2 matched={hits} "
+            f"[{_LOCAL_WATCHER_TAG}] [E3] verdict=downgraded rule=E3.v2 matched={hits} "
             f"msg_id={original_msg_id}\n"
             f"auto-reply 出口拦截（原文本见日志，请人工核实后转告对方）：\n{output[:800]}")
         output = _ASSERTION_BUFFER_TEXT
@@ -1911,7 +1913,11 @@ def process_messages():
                 if result is _GW_TURN_BUSY:
                     # E1: 有别的 gateway 回合在飞（多半是 handoff）→ 本轮让路。
                     # 不 ack、不记失败：消息保持未处理，2s 后下轮重试。
-                    log(f"⏭ {mid} gateway 忙（其它回合在飞），本轮让路")
+                    # 让路日志经 30s 节流：长 handoff（mac 上限 1800s）期间
+                    # 每条待处理消息每 2s 重试一次，不节流会刷 ~千行（tp v2 评审）。
+                    if _should_log_skip(f"busy:{mid_key}"):
+                        log(f"⏭ {mid} gateway 忙（其它回合在飞），本轮让路"
+                            f"（该行每 {_ACK_SKIP_LOG_INTERVAL:.0f}s 最多一次）")
                     continue
                 output, err = result
                 log(f"⏳ gateway 回合结束: info {mid} @ {time.strftime('%H:%M:%S')}")
@@ -2048,6 +2054,14 @@ def process_handoffs():
 
     log(f"📋 发现 handoff from={sender}: {summary[:60]}...")
 
+    # E1: 单 worker 守卫——同一时刻只跑一个 handoff；正在跑时本轮直接返回。
+    # ⚠️ 守卫必须在删文件之前：否则 worker 运行期间新到的 handoff 会被删掉而
+    # 静默依赖 _recover_next_handoff 延迟兜底（tp v2 评审次要项）。留文件本轮
+    # 不处理，下轮（2s 后）worker 放开即正常接力。
+    if _HANDOFF_WORKER_RUNNING.is_set():
+        log("⏭ 已有 handoff worker 在跑，本轮跳过（文件保留，待其完成后处理）")
+        return
+
     # 先删除 handoff 文件，防止重复处理
     try:
         os.remove(HANDOFF_FILE)
@@ -2064,13 +2078,6 @@ def process_handoffs():
         f"「确认」「收到」「standby」「静默待命」「（空）」这类纯确认语或占位符，它们会被当成噪音"
         f"消息转发给对方。\n"
     )
-
-    # E1: 单 worker 守卫——同一时刻只跑一个 handoff；正在跑时本轮直接返回。
-    # 文件已在下方删除，未处理消息由 _recover_next_handoff 兜底恢复。
-    # （process_handoffs 只被主循环单线程调用，Event 守卫的 check/set 竞态不可达。）
-    if _HANDOFF_WORKER_RUNNING.is_set():
-        log("⏭ 已有 handoff worker 在跑，本轮跳过（等待其完成）")
-        return
 
     # 子线程调用 Gateway API；回合经 _gw_turn 全局互斥（E1），不与 info 并发入队
     def _run_handoff(sender=sender, msg_id=msg_id):
