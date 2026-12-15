@@ -121,4 +121,4 @@ gateway 一行补丁（`history_from_session`）维持计划决议：不在本�
 
 tp 侧复核：语义合理（未闭合引号保守不掩码、引述后本人断言仍正常命中）；mac 工作区全量回归绿（watcher 相关 7/7）；已提交 `467e4b2` 并经 git bundle 同步回 tp，两端 HEAD/md5 一致，tp watcher 11:51 重启加载。tp 侧全量回归 10/10 绿。
 
-**最终状态**：两端 HEAD `467e4b2`，`tether_watcher.py` md5 `41861e2d…`，watcher 双端 active。
+**最终状态**：两端 HEAD `4a59c19`（v3 整改后），`tether_watcher.py` md5 `c1c8730c…`，watcher 双端 active。
