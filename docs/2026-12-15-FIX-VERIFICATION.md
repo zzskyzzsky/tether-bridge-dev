@@ -86,3 +86,11 @@ tp 侧收到（`0f1bd2cd`）：`【mac-弟弟 代答·非主会话】\n【出口
 4. **E4** relay 抹平身份 → 直连配置生效（sender 带昵称，出站 target 为对端 tailscale IP）
 
 gateway 一行补丁（`history_from_session`）维持计划决议：不在本波实施，E1 已消除复现场景。
+
+## 补记：mac 侧 E3 引述掩码补丁（467e4b2，2026-12-15 11:50）
+
+验收执行期间，mac 侧 hermes（mac-弟弟）在 `tether_watcher.py` 上追加了 E3 闸门增强：引述区间（行首 `>` 整行、「…」、“…”）内的断言词不计命中（防止引用 tp 原话被误判为本机断言），拦截日志补 `hits` 明细与 `msg_id`，通知头改 `[mac-watcher] [E3] verdict=downgraded`。
+
+tp 侧复核：语义合理（未闭合引号保守不掩码、引述后本人断言仍正常命中）；mac 工作区全量回归绿（watcher 相关 7/7）；已提交 `467e4b2` 并经 git bundle 同步回 tp，两端 HEAD/md5 一致，tp watcher 11:51 重启加载。tp 侧全量回归 10/10 绿。
+
+**最终状态**：两端 HEAD `467e4b2`，`tether_watcher.py` md5 `41861e2d…`，watcher 双端 active。
