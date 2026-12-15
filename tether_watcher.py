@@ -354,12 +354,43 @@ _ASSERTION_NOTIFY_COOLDOWN = 600.0  # 同内容告警 10 分钟内不重复
 _assertion_notify_cache = {}  # content_key -> ts
 
 
+def _quote_mask_spans(t):
+    """引述区间：行首 '>' 整行 + 「…」 + “…” 的 [start,end) 半开区间。"""
+    spans = []
+    pos = 0
+    for line in t.splitlines(keepends=True):
+        if line.lstrip().startswith(">"):
+            spans.append((pos, pos + len(line)))
+        pos += len(line)
+    for op, cl in (("「", "」"), ("“", "”")):
+        start = None
+        for i, ch in enumerate(t):
+            if ch == op and start is None:
+                start = i
+            elif ch == cl and start is not None:
+                spans.append((start, i + 1))
+                start = None
+    return spans
+
+
+def _assertion_hits(t):
+    """返回掩码外的断言词命中列表（整段落在引述区间内的不计）。"""
+    spans = _quote_mask_spans(t)
+    hits = []
+    for m in _ASSERTION_PAT.finditer(t):
+        s, e = m.span()
+        if any(s >= a and e <= b for a, b in spans):
+            continue
+        hits.append(m.group(0))
+    return hits
+
+
 def _has_unbacked_assertion(text):
     """结案/完成/删除类断言无结构化证据信号 → True（替换为缓冲话术外发）。"""
     t = (text or "").strip()
     if not t:
         return False
-    if not _ASSERTION_PAT.search(t):
+    if not _assertion_hits(t):
         return False
     if any(b in t for b in _BUFFER_WORDS):
         return False  # 自带缓冲语的「待核」结论放行
@@ -1331,10 +1362,13 @@ def _auto_reply(output, sender_info, original_msg_id=None):
     # E3: 无支撑断言不原样外发。不丢弃——替换为中性缓冲话术走正常发送路径，
     # 对端收到明确的「待人工确认」信号；主人收节流告警做最终裁决。
     if _has_unbacked_assertion(output):
-        log(f"🚫 auto-reply 拦截：无结构化证据的结案/删除/完成类断言 "
-            f"({output.strip()[:40]!r}) → 以缓冲话术替代外发 + 转主人通知")
+        hits = _assertion_hits(output)
+        log(f"🚫 auto-reply 拦截：无结构化证据的结案/删除/完成类断言 hits={hits} "
+            f"msg_id={original_msg_id} ({output.strip()[:40]!r}) → 以缓冲话术替代外发 + 转主人通知")
         _notify_owner_throttled(
-            f"[tp-watcher] auto-reply 出口拦截（原文本见日志，请人工核实后转告对方）：\n{output[:800]}")
+            f"[mac-watcher] [E3] verdict=downgraded rule=E3.v2 matched={hits} "
+            f"msg_id={original_msg_id}\n"
+            f"auto-reply 出口拦截（原文本见日志，请人工核实后转告对方）：\n{output[:800]}")
         output = _ASSERTION_BUFFER_TEXT
 
     # 目标主机：优先 TETHER_PEER_HOST（IP 直连，不依赖短名解析）
