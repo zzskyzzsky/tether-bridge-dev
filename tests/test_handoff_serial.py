@@ -96,8 +96,18 @@ def main():
 
     th = threading.Thread(target=run_info)
     th.start()
-    tw.process_handoffs()   # 主线程等 worker 完成（join 语义）
+    tw.process_handoffs()   # 返回即 worker 已启动（worker 是异步的，不阻塞）
     th.join()
+
+    # 等待 handoff 回合完成（worker 异步 + urllib 可能走代理慢连接），
+    # 轮询最多 5s，避免主线程在事件落账前就读 EVENTS 的竞态
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with _LOCK:
+            done = any(kind == "handoff" and phase == "end" for kind, phase, _ in EVENTS)
+        if done:
+            break
+        time.sleep(0.05)
 
     starts, ends = {}, {}
     with _LOCK:
