@@ -1906,7 +1906,6 @@ def process_messages():
 
             if _is_gateway_alive():
                 used_session = _session_for_attempt(mid_key)
-                log(f"⏳ gateway 回合开始: info {mid} @ {time.strftime('%H:%M:%S')}")
                 result = _gw_turn(
                     lambda: _gateway_chat(prompt, session=used_session),
                     blocking=False)
@@ -1920,6 +1919,9 @@ def process_messages():
                             f"（该行每 {_ACK_SKIP_LOG_INTERVAL:.0f}s 最多一次）")
                     continue
                 output, err = result
+                # ⏳ 开始日志必须在拿到锁之后：打在 _gw_turn 之前的话，
+                # 让路的每一轮都会打出假的「回合开始」（tp v3 评审遗留 2）。
+                log(f"⏳ gateway 回合开始: info {mid} @ {time.strftime('%H:%M:%S')}")
                 log(f"⏳ gateway 回合结束: info {mid} @ {time.strftime('%H:%M:%S')}")
                 if err is None and output is not None:
                     has_out = bool(output)
